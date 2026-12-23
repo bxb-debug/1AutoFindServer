@@ -1,5 +1,6 @@
 name: Build Android APK
 
+# 手动点 Run workflow 即可云端编译，本机无需 Android Studio / JDK / Gradle
 on:
   workflow_dispatch:
 
