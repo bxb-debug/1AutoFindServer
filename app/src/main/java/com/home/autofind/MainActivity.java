@@ -10,7 +10,6 @@ import android.content.DialogInterface;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
-import android.net.DhcpInfo;
 import android.net.Uri;
 import android.net.wifi.WifiManager;
 import android.os.Build;
@@ -21,7 +20,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.CookieManager;
-import android.webkit.DownloadListener;
 import android.webkit.ValueCallback;
 import android.webkit.WebChromeClient;
 import android.webkit.WebResourceRequest;
@@ -34,16 +32,17 @@ import android.widget.LinearLayout;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.BufferedReader;
 import java.io.InputStream;
 import java.io.InputStreamReader;
 import java.net.HttpURLConnection;
-import java.net.InetAddress;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
-import java.util.Comparator;
 import java.util.List;
 import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
@@ -53,7 +52,7 @@ import java.util.concurrent.TimeUnit;
 
 /**
  * 家庭服务器客户端：启动自动扫描局域网，找到运行聊天室(8081)/网盘(8083)的手机服务器，
- * IP 变动后无需手动改网址。支持手动指定 IP 兜底。
+ * IP 变动后无需手动改网址。支持自定义网页入口（可自定义名字，跟随服务器 IP 或固定网址）。
  */
 public class MainActivity extends Activity {
 
@@ -61,27 +60,49 @@ public class MainActivity extends Activity {
     private static final int DISK_PORT = 8083;
     private static final int REQ_FILE_CHOOSER = 1001;
     private static final int REQ_WRITE_PERM = 1002;
+
+    private static final int MODE_CHAT = 0;
+    private static final int MODE_DISK = 1;
+    private static final int MODE_CUSTOM = 2;
+
     private static final String PREFS_NAME = "autofind";
     private static final String KEY_HOST = "server_host";
     private static final String KEY_TAB = "last_tab";
+    private static final String KEY_MODE = "last_mode";
+    private static final String KEY_ENTRIES = "custom_entries";
+    private static final String KEY_LAST_CUSTOM = "last_custom_name";
 
     private WebView web;
     private TextView statusText;
-    private Button tabChat, tabDisk, btnRescan, btnSetting;
+    private Button tabChat, tabDisk, tabMore, btnRescan, btnSetting;
     private ValueCallback<Uri[]> filePathCallback;
     private SharedPreferences prefs;
     private final ExecutorService pool = Executors.newFixedThreadPool(28);
 
-    private String host = "";          // 已确认的服务器 IP（不含端口）
-    private int currentTab = 0;        // 0=聊天 1=网盘
+    private final List<Entry> entries = new ArrayList<>();
+    private String host = "";              // 已确认的服务器 IP（不含端口）
+    private int currentMode = MODE_CHAT;   // 0=聊天 1=网盘 2=自定义入口
+    private Entry currentEntry = null;     // 当前自定义入口
     private boolean scanning = false;
+
+    /** 一条自定义入口：显示名字 + 地址（端口/路径 或 完整 http 网址） */
+    private static class Entry {
+        String name;
+        String spec;
+        Entry(String name, String spec) { this.name = name; this.spec = spec; }
+    }
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences(PREFS_NAME, MODE_PRIVATE);
-        currentTab = prefs.getInt(KEY_TAB, 0);
+        loadEntries();
+        currentMode = prefs.getInt(KEY_MODE, prefs.getInt(KEY_TAB, MODE_CHAT));
         host = prefs.getString(KEY_HOST, "");
+        if (currentMode == MODE_CUSTOM) {
+            restoreLastCustom();
+            if (currentEntry == null) currentMode = MODE_CHAT;
+        }
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -117,27 +138,33 @@ public class MainActivity extends Activity {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setBackgroundColor(0xffffffff);
-        tabChat = tabBtn("💬 聊天", 0);
-        tabDisk = tabBtn("📁 网盘", 1);
+        tabChat = tabBtn("💬 聊天", MODE_CHAT);
+        tabDisk = tabBtn("📁 网盘", MODE_DISK);
+        tabMore = tabBtn("☰ 更多", MODE_CUSTOM);
         LinearLayout.LayoutParams lpTab = new LinearLayout.LayoutParams(0, dp(52), 1f);
-        tabChat.setLayoutParams(lpTab);
+        tabChat.setLayoutParams(new LinearLayout.LayoutParams(0, dp(52), 1f));
         tabDisk.setLayoutParams(new LinearLayout.LayoutParams(0, dp(52), 1f));
+        tabMore.setLayoutParams(new LinearLayout.LayoutParams(0, dp(52), 1f));
         bottom.addView(tabChat);
         bottom.addView(tabDisk);
+        bottom.addView(tabMore);
         root.addView(bottom, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         setContentView(root);
 
         btnRescan.setOnClickListener(v -> startScan(true));
         btnSetting.setOnClickListener(v -> showHostDialog());
+        updateTabs();
 
         if (Build.VERSION.SDK_INT <= 28
                 && checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED) {
             requestPermissions(new String[]{Manifest.permission.WRITE_EXTERNAL_STORAGE}, REQ_WRITE_PERM);
         }
 
-        // 先快速验证上次记住的 IP，失效则全网段扫描
-        if (!TextUtils.isEmpty(host)) {
+        // 有自定义固定网址时可直接打开；否则先快速验证上次记住的 IP，失效则全网段扫描
+        if (currentMode == MODE_CUSTOM && currentEntry != null && isExternal(currentEntry)) {
+            loadPage();
+        } else if (!TextUtils.isEmpty(host)) {
             setStatus("连接上次服务器 " + host + " …");
             final String cached = host;
             pool.execute(() -> {
@@ -166,12 +193,12 @@ public class MainActivity extends Activity {
         return b;
     }
 
-    private Button tabBtn(String label, int idx) {
+    private Button tabBtn(String label, int mode) {
         Button b = new Button(this);
         b.setText(label);
         b.setTextSize(15);
         b.setAllCaps(false);
-        b.setOnClickListener(v -> switchTab(idx));
+        b.setOnClickListener(v -> switchMode(mode));
         return b;
     }
 
@@ -205,13 +232,14 @@ public class MainActivity extends Activity {
         w.setWebViewClient(new WebViewClient() {
             @Override
             public boolean shouldOverrideUrlLoading(WebView view, WebResourceRequest req) {
-                return false; // 站内跳转（含聊天室/网盘互跳按钮）都在 WebView 内打开
+                return false; // 站内跳转都在 WebView 内打开
             }
 
             @Override
             public void onPageFinished(WebView view, String url) {
                 // 把聊天室/网盘页面顶部互跳按钮的网址同步为当前自动发现的 IP
-                if (!TextUtils.isEmpty(host)) {
+                if (!TextUtils.isEmpty(host)
+                        && (url.contains(":" + CHAT_PORT) || url.contains(":" + DISK_PORT))) {
                     String js = "try{"
                             + "var need=0;"
                             + "if(localStorage.getItem('chat_peer_url_disk')!=='http://" + host + ":8083/'){"
@@ -233,7 +261,7 @@ public class MainActivity extends Activity {
         });
 
         w.setWebChromeClient(new WebChromeClient() {
-            // 支持多选文件（聊天室刚加的多选图片、网盘上传）
+            // 支持多选文件（聊天室多选图片、网盘上传）
             @Override
             public boolean onShowFileChooser(WebView view, ValueCallback<Uri[]> cb, FileChooserParams params) {
                 if (filePathCallback != null) {
@@ -319,13 +347,28 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void switchTab(int idx) {
-        currentTab = idx;
-        prefs.edit().putInt(KEY_TAB, idx).apply();
-        tabChat.setBackgroundColor(idx == 0 ? 0xffe8edff : 0xffffffff);
-        tabDisk.setBackgroundColor(idx == 1 ? 0xffe8edff : 0xffffffff);
-        tabChat.setTextColor(idx == 0 ? 0xff4f7cff : 0xff666c7a);
-        tabDisk.setTextColor(idx == 1 ? 0xff4f7cff : 0xff666c7a);
+    // ==================== 底部导航与入口切换 ====================
+
+    private void updateTabs() {
+        int[] modes = {MODE_CHAT, MODE_DISK, MODE_CUSTOM};
+        Button[] tabs = {tabChat, tabDisk, tabMore};
+        for (int i = 0; i < tabs.length; i++) {
+            boolean on = (currentMode == modes[i]);
+            tabs[i].setBackgroundColor(on ? 0xffe8edff : 0xffffffff);
+            tabs[i].setTextColor(on ? 0xff4f7cff : 0xff666c7a);
+        }
+        tabMore.setText(entries.isEmpty() ? "☰ 更多" : "☰ 更多(" + entries.size() + ")");
+    }
+
+    private void switchMode(int mode) {
+        if (mode == MODE_CUSTOM) {
+            showMoreDialog();
+            return;
+        }
+        currentMode = mode;
+        currentEntry = null;
+        saveMode();
+        updateTabs();
         if (!TextUtils.isEmpty(host)) {
             loadPage();
         } else {
@@ -333,18 +376,264 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void openCustom(Entry e) {
+        currentMode = MODE_CUSTOM;
+        currentEntry = e;
+        saveMode();
+        prefs.edit().putString(KEY_LAST_CUSTOM, e.name).apply();
+        updateTabs();
+        if (isExternal(e)) {
+            setStatus("已打开 " + e.name);
+            web.loadUrl(resolveUrl(e));
+        } else if (TextUtils.isEmpty(host)) {
+            setStatus("正在寻找服务器…");
+            startScan(false);
+        } else {
+            loadPage();
+        }
+    }
+
     private void onHostFound(String found) {
         host = found;
         prefs.edit().putString(KEY_HOST, found).apply();
         setStatus("服务器 " + found + "（IP 变了会自动找）");
-        switchTab(currentTab);
+        updateTabs();
+        loadPage();
     }
 
     private void loadPage() {
-        int port = (currentTab == 0) ? CHAT_PORT : DISK_PORT;
-        String url = "http://" + host + ":" + port + "/";
-        setStatus("已连接 " + host + " · " + (currentTab == 0 ? "聊天室" : "网盘"));
+        String url, label;
+        if (currentMode == MODE_CUSTOM && currentEntry != null) {
+            url = resolveUrl(currentEntry);
+            label = currentEntry.name;
+            if (TextUtils.isEmpty(url)) {
+                startScan(false);
+                return;
+            }
+        } else {
+            if (TextUtils.isEmpty(host)) {
+                startScan(false);
+                return;
+            }
+            int port = (currentMode == MODE_CHAT) ? CHAT_PORT : DISK_PORT;
+            url = "http://" + host + ":" + port + "/";
+            label = (currentMode == MODE_CHAT) ? "聊天室" : "网盘";
+        }
+        setStatus("已连接 " + (TextUtils.isEmpty(host) ? "网址" : host) + " · " + label);
         web.loadUrl(url);
+    }
+
+    // ==================== 自定义入口管理 ====================
+
+    private void loadEntries() {
+        entries.clear();
+        String raw = prefs.getString(KEY_ENTRIES, "[]");
+        try {
+            JSONArray arr = new JSONArray(raw);
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject o = arr.getJSONObject(i);
+                String n = o.optString("name", "");
+                String u = o.optString("spec", "");
+                if (!TextUtils.isEmpty(u)) entries.add(new Entry(TextUtils.isEmpty(n) ? u : n, u));
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private void saveEntries() {
+        JSONArray arr = new JSONArray();
+        try {
+            for (Entry e : entries) {
+                JSONObject o = new JSONObject();
+                o.put("name", e.name);
+                o.put("spec", e.spec);
+                arr.put(o);
+            }
+        } catch (Exception ignored) {}
+        prefs.edit().putString(KEY_ENTRIES, arr.toString()).apply();
+    }
+
+    private void saveMode() {
+        prefs.edit().putInt(KEY_MODE, currentMode).apply();
+    }
+
+    private void restoreLastCustom() {
+        String lastName = prefs.getString(KEY_LAST_CUSTOM, "");
+        for (Entry e : entries) {
+            if (e.name.equals(lastName)) { currentEntry = e; return; }
+        }
+        if (!entries.isEmpty()) currentEntry = entries.get(0);
+    }
+
+    private boolean isExternal(Entry e) {
+        if (e == null || TextUtils.isEmpty(e.spec)) return false;
+        String s = e.spec.trim().toLowerCase();
+        return s.startsWith("http://") || s.startsWith("https://");
+    }
+
+    /** 端口/路径跟随服务器 IP；完整 http(s) 网址原样打开 */
+    private String resolveUrl(Entry e) {
+        if (e == null || TextUtils.isEmpty(e.spec)) return "";
+        String spec = e.spec.trim();
+        if (isExternal(e)) return spec;
+        if (TextUtils.isEmpty(host)) return "";
+        while (spec.startsWith("/")) spec = spec.substring(1);
+        if (spec.isEmpty()) return "http://" + host + "/";
+        String first = spec, rest = "";
+        int slash = spec.indexOf('/');
+        if (slash >= 0) {
+            first = spec.substring(0, slash);
+            rest = spec.substring(slash);
+        }
+        if (first.matches("\\d{1,5}")) {
+            if (rest.isEmpty()) rest = "/";
+            return "http://" + host + ":" + first + rest;
+        }
+        return "http://" + host + "/" + spec;
+    }
+
+    private void showMoreDialog() {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(8), dp(4), dp(8), dp(4));
+
+        if (entries.isEmpty()) {
+            TextView empty = new TextView(this);
+            empty.setText("还没有自定义入口，点下方「＋ 添加入口」新建一个");
+            empty.setTextSize(14);
+            empty.setTextColor(0xff666c7a);
+            empty.setPadding(dp(8), dp(16), dp(8), dp(16));
+            box.addView(empty);
+        }
+
+        final AlertDialog[] dlgRef = new AlertDialog[1];
+        for (int i = 0; i < entries.size(); i++) {
+            final Entry e = entries.get(i);
+            final int idx = i;
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(4), dp(4), dp(4), dp(4));
+
+            TextView name = new TextView(this);
+            boolean active = (currentMode == MODE_CUSTOM && currentEntry == e);
+            name.setText((active ? "▶ " : "🌐 ") + e.name);
+            name.setTextSize(15);
+            name.setTextColor(active ? 0xff4f7cff : 0xff222222);
+            name.setLayoutParams(new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            name.setOnClickListener(v -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                openCustom(e);
+            });
+
+            Button edit = smallBtn("✎");
+            edit.setOnClickListener(v -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                showEntryEditor(e);
+            });
+            Button del = smallBtn("×");
+            del.setOnClickListener(v -> {
+                if (dlgRef[0] != null) dlgRef[0].dismiss();
+                confirmDelete(idx);
+            });
+
+            row.addView(name);
+            row.addView(edit);
+            row.addView(del);
+            box.addView(row);
+        }
+
+        Button add = new Button(this);
+        add.setText("＋ 添加入口");
+        add.setAllCaps(false);
+        add.setOnClickListener(v -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+            showEntryEditor(null);
+        });
+        box.addView(add, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        dlgRef[0] = new AlertDialog.Builder(this)
+                .setTitle("自定义入口")
+                .setMessage("填端口/路径会跟随服务器 IP；填完整网址则固定打开。")
+                .setView(box)
+                .setNegativeButton("关闭", null)
+                .create();
+        dlgRef[0].show();
+    }
+
+    private void showEntryEditor(final Entry editing) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(16), dp(8), dp(16), dp(4));
+
+        final EditText nameIn = new EditText(this);
+        nameIn.setHint("入口名字，例如：WSToolbox 管理");
+        nameIn.setText(editing == null ? "" : editing.name);
+        nameIn.setSingleLine(true);
+
+        final EditText urlIn = new EditText(this);
+        urlIn.setHint("8082 或 8082/admin/，也可填 http://...");
+        urlIn.setText(editing == null ? "" : editing.spec);
+        urlIn.setSingleLine(true);
+
+        LinearLayout.LayoutParams lpIn = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        box.addView(nameIn, lpIn);
+        box.addView(urlIn, lpIn);
+
+        new AlertDialog.Builder(this)
+                .setTitle(editing == null ? "添加入口" : "编辑入口")
+                .setMessage("名字随意起；地址填端口/路径会自动跟随服务器 IP，填完整 http(s) 网址则固定打开该地址。")
+                .setView(box)
+                .setPositiveButton("保存", (DialogInterface d, int which) -> {
+                    String n = nameIn.getText().toString().trim();
+                    String u = urlIn.getText().toString().trim();
+                    if (TextUtils.isEmpty(u)) {
+                        Toast.makeText(MainActivity.this, "请填写地址", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    if (TextUtils.isEmpty(n)) n = u;
+                    if (editing == null) {
+                        Entry ne = new Entry(n, u);
+                        entries.add(ne);
+                        saveEntries();
+                        updateTabs();
+                        Toast.makeText(MainActivity.this, "已添加「" + n + "」", Toast.LENGTH_SHORT).show();
+                    } else {
+                        editing.name = n;
+                        editing.spec = u;
+                        saveEntries();
+                        updateTabs();
+                        if (currentMode == MODE_CUSTOM && currentEntry == editing) loadPage();
+                        Toast.makeText(MainActivity.this, "已保存「" + n + "」", Toast.LENGTH_SHORT).show();
+                    }
+                })
+                .setNegativeButton("取消", null)
+                .show();
+    }
+
+    private void confirmDelete(final int idx) {
+        if (idx < 0 || idx >= entries.size()) return;
+        final Entry e = entries.get(idx);
+        new AlertDialog.Builder(this)
+                .setTitle("删除入口")
+                .setMessage("确定删除「" + e.name + "」吗？")
+                .setPositiveButton("删除", (DialogInterface d, int which) -> {
+                    boolean wasCurrent = (currentMode == MODE_CUSTOM && currentEntry == e);
+                    entries.remove(idx);
+                    saveEntries();
+                    if (wasCurrent) {
+                        if (!entries.isEmpty()) {
+                            openCustom(entries.get(0));
+                        } else {
+                            switchMode(MODE_CHAT);
+                        }
+                    } else {
+                        updateTabs();
+                    }
+                    Toast.makeText(MainActivity.this, "已删除「" + e.name + "」", Toast.LENGTH_SHORT).show();
+                })
+                .setNegativeButton("取消", null)
+                .show();
     }
 
     // ==================== 局域网自动扫描 ====================
@@ -419,7 +708,8 @@ public class MainActivity extends Activity {
 
     /** 快速验证某个 IP 是否是我们的服务器 */
     private boolean checkHost(String ip, int timeout) {
-        return probeHost(ip, timeout).score >= 2;
+        HostScore hs = probeHost(ip, timeout);
+        return hs != null && hs.score >= 2;
     }
 
     private HostScore probeHost(String ip, int timeout) {
